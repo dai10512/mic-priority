@@ -151,7 +151,7 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func updateTooltip() {
         let current = AudioInputs.current()
-        let name = AudioInputs.available().first { $0.id == current }?.device.name ?? "入力なし"
+        let name = AudioInputs.available().first { $0.id == current }?.device.name ?? (current == nil ? "入力なし" : "一覧の対象外")
         let mode = automatic ? "自動" : "手動"
         statusItem.button?.toolTip = "\(name)（\(mode)）"
     }
@@ -160,7 +160,7 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.removeAllItems()
         let inputs = AudioInputs.available()
         let current = AudioInputs.current()
-        let name = inputs.first { $0.id == current }?.device.name ?? "入力なし"
+        let name = inputs.first { $0.id == current }?.device.name ?? (current == nil ? "入力なし" : "一覧の対象外")
         menu.addItem(NSMenuItem(title: "現在の入力  \(name)", action: nil, keyEquivalent: ""))
         if meter.isRunning {
             let meterItem = NSMenuItem(title: "入力レベル", action: nil, keyEquivalent: "")

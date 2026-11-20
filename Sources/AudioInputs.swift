@@ -39,6 +39,13 @@ enum AudioInputs {
         }
         guard status == noErr else { return [] }
         return ids.prefix(Int(size) / stride).compactMap { id in
+            guard readUInt32(kAudioDevicePropertyDeviceIsAlive, from: id) == 1,
+                  let transport = readUInt32(kAudioDevicePropertyTransportType, from: id),
+                  transport != kAudioDeviceTransportTypeVirtual,
+                  transport != kAudioDeviceTransportTypeAggregate,
+                  readUInt32(kAudioObjectPropertyClass, from: id) != kAudioAggregateDeviceClassID
+            else { return nil }
+
             var streams = AudioObjectPropertyAddress(
                 mSelector: kAudioDevicePropertyStreams, mScope: kAudioDevicePropertyScopeInput,
                 mElement: kAudioObjectPropertyElementMain
@@ -50,6 +57,14 @@ enum AudioInputs {
                   let name = readString(kAudioObjectPropertyName, from: id) else { return nil }
             return ConnectedInput(device: AudioInput(uid: uid, name: name), id: id)
         }.sorted { $0.device.name.localizedStandardCompare($1.device.name) == .orderedAscending }
+    }
+
+    private static func readUInt32(_ selector: AudioObjectPropertySelector, from id: AudioDeviceID) -> UInt32? {
+        var address = systemProperty(selector)
+        var value: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        let status = AudioObjectGetPropertyData(id, &address, 0, nil, &size, &value)
+        return status == noErr ? value : nil
     }
 
     private static func readString(_ selector: AudioObjectPropertySelector, from id: AudioDeviceID) -> String? {
