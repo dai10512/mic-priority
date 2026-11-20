@@ -1,0 +1,79 @@
+import CoreAudio
+import Foundation
+
+struct AudioInput: Codable, Equatable {
+    let uid: String
+    let name: String
+}
+
+struct ConnectedInput {
+    let device: AudioInput
+    let id: AudioDeviceID
+}
+
+enum AudioInputs {
+    static func systemProperty(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(
+            mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+    }
+
+    static let system = AudioObjectID(kAudioObjectSystemObject)
+    static let monitoredSelectors = [
+        kAudioHardwarePropertyDevices,
+        kAudioHardwarePropertyDefaultInputDevice,
+        kAudioHardwarePropertyServiceRestarted
+    ]
+
+    static func available() -> [ConnectedInput] {
+        var address = systemProperty(kAudioHardwarePropertyDevices)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr,
+              size > 0 else { return [] }
+
+        let stride = MemoryLayout<AudioDeviceID>.stride
+        var ids = [AudioDeviceID](repeating: 0, count: Int(size) / stride)
+        let status = ids.withUnsafeMutableBytes { buffer in
+            AudioObjectGetPropertyData(system, &address, 0, nil, &size, buffer.baseAddress!)
+        }
+        guard status == noErr else { return [] }
+        return ids.prefix(Int(size) / stride).compactMap { id in
+            var streams = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyStreams, mScope: kAudioDevicePropertyScopeInput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var streamSize: UInt32 = 0
+            guard AudioObjectGetPropertyDataSize(id, &streams, 0, nil, &streamSize) == noErr,
+                  streamSize > 0,
+                  let uid = readString(kAudioDevicePropertyDeviceUID, from: id),
+                  let name = readString(kAudioObjectPropertyName, from: id) else { return nil }
+            return ConnectedInput(device: AudioInput(uid: uid, name: name), id: id)
+        }.sorted { $0.device.name.localizedStandardCompare($1.device.name) == .orderedAscending }
+    }
+
+    private static func readString(_ selector: AudioObjectPropertySelector, from id: AudioDeviceID) -> String? {
+        var address = systemProperty(selector)
+        var value: CFString?
+        var size = UInt32(MemoryLayout<CFString?>.size)
+        let status = withUnsafeMutablePointer(to: &value) { pointer in
+            AudioObjectGetPropertyData(id, &address, 0, nil, &size, pointer)
+        }
+        guard status == noErr, let value else { return nil }
+        return value as String
+    }
+
+    static func current() -> AudioDeviceID? {
+        var address = systemProperty(kAudioHardwarePropertyDefaultInputDevice)
+        var id: AudioDeviceID = 0
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        let status = AudioObjectGetPropertyData(system, &address, 0, nil, &size, &id)
+        return status == noErr && id != kAudioObjectUnknown ? id : nil
+    }
+
+    static func select(_ input: ConnectedInput) -> OSStatus {
+        var address = systemProperty(kAudioHardwarePropertyDefaultInputDevice)
+        var id = input.id
+        return AudioObjectSetPropertyData(system, &address, 0, nil, UInt32(MemoryLayout<AudioDeviceID>.size), &id)
+    }
+}

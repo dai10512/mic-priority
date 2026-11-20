@@ -1,0 +1,219 @@
+import AppKit
+import CoreAudio
+
+@MainActor
+final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private let defaults = UserDefaults.standard
+    private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private let menu = NSMenu()
+    private var priority: [AudioInput] = []
+    private var automatic = false
+    private var update: DispatchWorkItem?
+    private var selectionError: String?
+    private var listeners: [AudioObjectPropertySelector] = []
+
+    private lazy var audioChanged: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+        self?.scheduleRefresh()
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        automatic = defaults.bool(forKey: "automatic")
+        if let saved = defaults.data(forKey: "priority"),
+           let decoded = try? JSONDecoder().decode([AudioInput].self, from: saved) {
+            priority = decoded
+        }
+        menu.delegate = self
+        statusItem.menu = menu
+        statusItem.button?.image = NSImage(
+            systemSymbolName: "mic", accessibilityDescription: "マイク切り替え"
+        )
+        for selector in AudioInputs.monitoredSelectors {
+            var address = AudioInputs.systemProperty(selector)
+            if AudioObjectAddPropertyListenerBlock(AudioInputs.system, &address, .main, audioChanged) == noErr {
+                listeners.append(selector)
+            }
+        }
+        refresh()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        update?.cancel()
+        for selector in listeners {
+            var address = AudioInputs.systemProperty(selector)
+            AudioObjectRemovePropertyListenerBlock(AudioInputs.system, &address, .main, audioChanged)
+        }
+    }
+
+    private func scheduleRefresh() {
+        update?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.refresh() }
+        update = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(350), execute: work)
+    }
+
+    private func refresh() {
+        let inputs = AudioInputs.available()
+        let current = AudioInputs.current()
+        if automatic, let preferred = preferredInput(in: inputs), preferred.id != current {
+            select(preferred)
+        } else if automatic {
+            selectionError = nil
+        }
+        updateTooltip()
+    }
+
+    private func preferredInput(in inputs: [ConnectedInput]) -> ConnectedInput? {
+        for entry in priority {
+            if let input = inputs.first(where: { $0.device.uid == entry.uid }) {
+                return input
+            }
+        }
+        return nil
+    }
+
+    private func select(_ input: ConnectedInput) {
+        let result = AudioInputs.select(input)
+        selectionError = result == noErr ? nil : "切り替えに失敗しました（\(result)）"
+    }
+
+    private func updateTooltip() {
+        let current = AudioInputs.current()
+        let name = AudioInputs.available().first { $0.id == current }?.device.name ?? "入力なし"
+        let mode = automatic ? "自動" : "手動"
+        statusItem.button?.toolTip = "\(name)（\(mode)）"
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let inputs = AudioInputs.available()
+        let current = AudioInputs.current()
+        let name = inputs.first { $0.id == current }?.device.name ?? "入力なし"
+        menu.addItem(NSMenuItem(title: "現在の入力  \(name)", action: nil, keyEquivalent: ""))
+        if let selectionError {
+            menu.addItem(NSMenuItem(title: selectionError, action: nil, keyEquivalent: ""))
+        }
+        if listeners.count < AudioInputs.monitoredSelectors.count {
+            menu.addItem(NSMenuItem(title: "一部のオーディオ変更を監視できません", action: nil, keyEquivalent: ""))
+        }
+        let automation = priority.isEmpty
+            ? NSMenuItem(title: "優先順位で自動切り替え", action: nil, keyEquivalent: "")
+            : item("優先順位で自動切り替え", #selector(toggleAutomatic))
+        automation.state = automatic ? .on : .off
+        menu.addItem(automation)
+        menu.addItem(.separator())
+        if inputs.isEmpty {
+            menu.addItem(NSMenuItem(title: "利用できるマイクがありません", action: nil, keyEquivalent: ""))
+        }
+        for input in inputs {
+            let choice = item(input.device.name, #selector(chooseInput(_:)), uid: input.device.uid)
+            choice.state = input.id == current ? .on : .off
+            menu.addItem(choice)
+        }
+
+        menu.addItem(.separator())
+        let priorityItem = NSMenuItem(title: "マイクの優先順位", action: nil, keyEquivalent: "")
+        priorityItem.submenu = priorityMenu(inputs)
+        menu.addItem(priorityItem)
+        menu.addItem(item("終了", #selector(quit)))
+    }
+
+    private func priorityMenu(_ inputs: [ConnectedInput]) -> NSMenu {
+        let submenu = NSMenu()
+        for (index, saved) in priority.enumerated() {
+            let connected = inputs.first { $0.device.uid == saved.uid }
+            let name = connected?.device.name ?? "\(saved.name)（未接続）"
+            let entry = NSMenuItem(title: "\(index + 1). \(name)", action: nil, keyEquivalent: "")
+            let actions = NSMenu()
+            if index > 0 {
+                actions.addItem(item("優先順位を1つ上げる", #selector(promote(_:)), uid: saved.uid))
+            }
+            actions.addItem(item("優先順位から外す", #selector(removePriority(_:)), uid: saved.uid))
+            entry.submenu = actions
+            submenu.addItem(entry)
+        }
+        let unranked = inputs.filter { input in !priority.contains { $0.uid == input.device.uid } }
+        if !unranked.isEmpty && !priority.isEmpty {
+            submenu.addItem(.separator())
+        }
+        for input in unranked {
+            submenu.addItem(item("\(input.device.name) を追加", #selector(addPriority(_:)), uid: input.device.uid))
+        }
+        if submenu.items.isEmpty {
+            submenu.addItem(NSMenuItem(title: "登録できるマイクがありません", action: nil, keyEquivalent: ""))
+        }
+        return submenu
+    }
+
+    private func item(_ title: String, _ action: Selector, uid: String? = nil) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        item.target = self
+        item.representedObject = uid
+        return item
+    }
+
+    @objc private func toggleAutomatic() {
+        automatic.toggle()
+        savePreferences()
+    }
+
+    @objc private func chooseInput(_ sender: NSMenuItem) {
+        guard let uid = sender.representedObject as? String,
+              let input = AudioInputs.available().first(where: { $0.device.uid == uid }) else {
+            selectionError = "このマイクは現在利用できません"
+            return
+        }
+        automatic = false
+        savePreferences()
+        select(input)
+        updateTooltip()
+    }
+
+    @objc private func addPriority(_ sender: NSMenuItem) {
+        guard let uid = sender.representedObject as? String,
+              !priority.contains(where: { $0.uid == uid }),
+              let input = AudioInputs.available().first(where: { $0.device.uid == uid }) else { return }
+        priority.append(input.device)
+        savePreferences()
+    }
+
+    @objc private func promote(_ sender: NSMenuItem) {
+        guard let uid = sender.representedObject as? String,
+              let index = priority.firstIndex(where: { $0.uid == uid }), index > 0 else { return }
+        priority.swapAt(index, index - 1)
+        savePreferences()
+    }
+
+    @objc private func removePriority(_ sender: NSMenuItem) {
+        guard let uid = sender.representedObject as? String else { return }
+        priority.removeAll { $0.uid == uid }
+        if priority.isEmpty { automatic = false }
+        savePreferences()
+    }
+
+    private func savePreferences() {
+        selectionError = nil
+        defaults.set(automatic, forKey: "automatic")
+        defaults.set(try? JSONEncoder().encode(priority), forKey: "priority")
+        refresh()
+    }
+
+    @objc private func quit() {
+        NSApplication.shared.terminate(nil)
+    }
+}
+
+if CommandLine.arguments.dropFirst() == ["--list-inputs"] {
+    let current = AudioInputs.current()
+    for input in AudioInputs.available() {
+        print("\(input.id == current ? "*" : " ") \(input.device.name)")
+    }
+} else {
+    MainActor.assumeIsolated {
+        let app = NSApplication.shared
+        let delegate = MicMenu()
+        app.delegate = delegate
+        withExtendedLifetime(delegate) {
+            app.run()
+        }
+    }
+}
