@@ -1,0 +1,101 @@
+import AppKit
+import AVFoundation
+import CoreAudio
+
+@MainActor
+final class InputMeter {
+    private var engine: AVAudioEngine?
+    private var generation = 0
+    private var displayedLevel: Float = 0
+    private(set) var deviceID: AudioDeviceID?
+    private(set) var isRunning = false
+    var onLevel: ((Float) -> Void)?
+
+    func start(deviceID: AudioDeviceID) -> Bool {
+        if self.deviceID == deviceID, engine?.isRunning == true { return true }
+        stop()
+
+        let engine = AVAudioEngine()
+        let input = engine.inputNode
+        let format = input.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0,
+              format.commonFormat == .pcmFormatFloat32 else { return false }
+
+        let generation = self.generation
+        input.installTap(onBus: 0, bufferSize: 1024, format: nil, block: Self.measure { [weak self] level in
+            MainActor.assumeIsolated {
+                self?.receive(level, generation: generation)
+            }
+        })
+        do {
+            try engine.start()
+        } catch {
+            input.removeTap(onBus: 0)
+            return false
+        }
+        self.engine = engine
+        self.deviceID = deviceID
+        isRunning = true
+        return true
+    }
+
+    func stop() {
+        generation += 1
+        if let engine {
+            engine.stop()
+            engine.inputNode.removeTap(onBus: 0)
+        }
+        engine = nil
+        deviceID = nil
+        isRunning = false
+        displayedLevel = 0
+        onLevel?(0)
+    }
+
+    private func receive(_ level: Float, generation: Int) {
+        guard generation == self.generation, isRunning else { return }
+        displayedLevel = max(level, displayedLevel * 0.82)
+        onLevel?(displayedLevel)
+    }
+
+    private nonisolated static func measure(_ publish: @escaping @Sendable (Float) -> Void) -> AVAudioNodeTapBlock {
+        { buffer, _ in
+            guard let channels = buffer.floatChannelData, buffer.frameLength > 0 else { return }
+            let stride = buffer.stride
+            var loudest: Float = 0
+            for channel in 0..<Int(buffer.format.channelCount) {
+                let samples = channels[channel]
+                var sum: Float = 0
+                for frame in 0..<Int(buffer.frameLength) {
+                    let sample = samples[frame * stride]
+                    sum += sample * sample
+                }
+                loudest = max(loudest, sqrt(sum / Float(buffer.frameLength)))
+            }
+            let decibels = 20 * log10(max(loudest, 0.000_001))
+            let level = min(1, max(0, (decibels + 55) / 55))
+            RunLoop.main.perform(inModes: [.common, .eventTracking]) { publish(level) }
+        }
+    }
+}
+
+@MainActor
+enum MeterIcon {
+    static let images: [NSImage] = (0...4).map { activeBars in
+        let size = NSSize(width: 31, height: 18)
+        let image = NSImage(size: size, flipped: false) { _ in
+            let mic = NSImage(systemSymbolName: "mic", accessibilityDescription: nil)
+            mic?.draw(in: NSRect(x: 0, y: 1, width: 13, height: 16))
+            for index in 0..<4 {
+                NSColor.black.withAlphaComponent(index < activeBars ? 1 : 0.24).setFill()
+                NSBezierPath(
+                    roundedRect: NSRect(x: 15 + index * 4, y: 3, width: 3, height: 4 + index * 3),
+                    xRadius: 1, yRadius: 1
+                ).fill()
+            }
+            return true
+        }
+        image.isTemplate = true
+        return image
+    }
+}

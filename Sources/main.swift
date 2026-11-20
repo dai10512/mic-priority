@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import CoreAudio
 
 @MainActor
@@ -10,6 +11,12 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var automatic = false
     private var update: DispatchWorkItem?
     private var selectionError: String?
+    private let meter = InputMeter()
+    private let meterBar = NSProgressIndicator(frame: NSRect(x: 15, y: 5, width: 165, height: 12))
+    private var meterEnabled = false
+    private var requestingMeterPermission = false
+    private var meterMessage: String?
+    private var shownBars: Int?
     private var listeners: [AudioObjectPropertySelector] = []
 
     private lazy var audioChanged: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
@@ -24,9 +31,15 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         menu.delegate = self
         statusItem.menu = menu
-        statusItem.button?.image = NSImage(
-            systemSymbolName: "mic", accessibilityDescription: "マイク切り替え"
-        )
+        statusItem.button?.setAccessibilityLabel("マイク切り替え")
+        meterBar.style = .bar
+        meterBar.isIndeterminate = false
+        meterBar.minValue = 0
+        meterBar.maxValue = 1
+        meterBar.setAccessibilityLabel("マイクの入力レベル")
+        meter.onLevel = { [weak self] level in self?.showLevel(level) }
+        meterEnabled = defaults.bool(forKey: "meterEnabled")
+        showLevel(0)
         for selector in AudioInputs.monitoredSelectors {
             var address = AudioInputs.systemProperty(selector)
             if AudioObjectAddPropertyListenerBlock(AudioInputs.system, &address, .main, audioChanged) == noErr {
@@ -38,6 +51,7 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         update?.cancel()
+        meter.stop()
         for selector in listeners {
             var address = AudioInputs.systemProperty(selector)
             AudioObjectRemovePropertyListenerBlock(AudioInputs.system, &address, .main, audioChanged)
@@ -60,6 +74,65 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
             selectionError = nil
         }
         updateTooltip()
+        refreshMeter()
+    }
+
+    private func refreshMeter() {
+        guard meterEnabled else { return }
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+            meterEnabled = false
+            defaults.set(false, forKey: "meterEnabled")
+            meterMessage = "マイクへのアクセス許可が必要です"
+            meter.stop()
+            return
+        }
+        guard let current = AudioInputs.current() else {
+            meter.stop()
+            meterMessage = "入力メーターに使えるマイクがありません"
+            return
+        }
+        meterMessage = meter.start(deviceID: current) ? nil : "入力メーターを開始できませんでした"
+        updateMeterIcon()
+    }
+
+    private func showLevel(_ level: Float) {
+        meterBar.doubleValue = Double(level)
+        updateMeterIcon()
+    }
+
+    private func updateMeterIcon() {
+        let bars = meterEnabled && meter.isRunning ? Int(ceil(meterBar.doubleValue * 4)) : nil
+        if bars == shownBars, statusItem.button?.image != nil { return }
+        shownBars = bars
+        if let bars {
+            statusItem.length = 39
+            statusItem.button?.image = MeterIcon.images[bars]
+        } else {
+            statusItem.length = NSStatusItem.squareLength
+            statusItem.button?.image = NSImage(systemSymbolName: "mic", accessibilityDescription: nil)
+        }
+    }
+
+    @objc private func toggleMeter() {
+        if meterEnabled {
+            meterEnabled = false
+            meterMessage = nil
+            defaults.set(false, forKey: "meterEnabled")
+            meter.stop()
+            return
+        }
+        guard !requestingMeterPermission else { return }
+        requestingMeterPermission = true
+        AVCaptureDevice.requestAccess(for: .audio) { [weak self] allowed in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.requestingMeterPermission = false
+                self.meterEnabled = allowed
+                self.defaults.set(allowed, forKey: "meterEnabled")
+                self.meterMessage = allowed ? nil : "システム設定の「マイク」でアクセスを許可してください"
+                self.refreshMeter()
+            }
+        }
     }
 
     private func preferredInput(in inputs: [ConnectedInput]) -> ConnectedInput? {
@@ -89,6 +162,20 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let current = AudioInputs.current()
         let name = inputs.first { $0.id == current }?.device.name ?? "入力なし"
         menu.addItem(NSMenuItem(title: "現在の入力  \(name)", action: nil, keyEquivalent: ""))
+        if meter.isRunning {
+            let meterItem = NSMenuItem(title: "入力レベル", action: nil, keyEquivalent: "")
+            let view = NSView(frame: NSRect(x: 0, y: 0, width: 195, height: 22))
+            meterBar.removeFromSuperview()
+            view.addSubview(meterBar)
+            meterItem.view = view
+            menu.addItem(meterItem)
+        }
+        if let meterMessage {
+            menu.addItem(NSMenuItem(title: meterMessage, action: nil, keyEquivalent: ""))
+        }
+        let meterToggle = item("入力レベルを表示", #selector(toggleMeter))
+        meterToggle.state = meterEnabled ? .on : .off
+        menu.addItem(meterToggle)
         if let selectionError {
             menu.addItem(NSMenuItem(title: selectionError, action: nil, keyEquivalent: ""))
         }
