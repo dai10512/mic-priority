@@ -18,12 +18,23 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var meterMessage: String?
     private var shownBars: Int?
     private var listeners: [AudioObjectPropertySelector] = []
+    private var savedVolumes: [String: Float] = [:]
+    private var volumeListeners: [AudioDeviceID: [UInt32]] = [:]
+    private var volumeSettleUntil = Date.distantPast
+    private var sliderDevice: ConnectedInput?
 
     private lazy var audioChanged: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
         self?.scheduleRefresh()
     }
 
+    private lazy var volumeChanged: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+        self?.recordVolumes()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if let saved = defaults.dictionary(forKey: "inputVolumes") as? [String: Float] {
+            savedVolumes = saved
+        }
         automatic = defaults.bool(forKey: "automatic")
         if let saved = defaults.data(forKey: "priority"),
            let decoded = try? JSONDecoder().decode([AudioInput].self, from: saved) {
@@ -56,9 +67,66 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
             var address = AudioInputs.systemProperty(selector)
             AudioObjectRemovePropertyListenerBlock(AudioInputs.system, &address, .main, audioChanged)
         }
+        for (id, elements) in volumeListeners {
+            for element in elements {
+                var address = AudioInputs.volumeAddress(element)
+                AudioObjectRemovePropertyListenerBlock(id, &address, .main, volumeChanged)
+            }
+        }
+    }
+
+    // MARK: 入力感度の記憶と復元
+
+    /// 接続・切り替え直後はmacOSやイヤホン側が感度を初期化することがあるため、
+    /// その間の変化はユーザー操作とみなさず保存しない。
+    private static let volumeSettleInterval: TimeInterval = 3
+
+    private func restoreVolumes(_ inputs: [ConnectedInput]) {
+        for input in inputs {
+            let uid = input.device.uid
+            guard let saved = savedVolumes[uid] else { continue }
+            if let now = AudioInputs.volume(of: input.id), abs(now - saved) > 0.01 {
+                AudioInputs.setVolume(saved, of: input.id)
+            }
+        }
+    }
+
+    private func watchVolumes(_ inputs: [ConnectedInput]) {
+        let ids = Set(inputs.map(\.id))
+        for (id, elements) in volumeListeners where !ids.contains(id) {
+            for element in elements {
+                var address = AudioInputs.volumeAddress(element)
+                AudioObjectRemovePropertyListenerBlock(id, &address, .main, volumeChanged)
+            }
+            volumeListeners[id] = nil
+        }
+        for input in inputs where volumeListeners[input.id] == nil {
+            volumeListeners[input.id] = AudioInputs.volumeElements(of: input.id).filter { element in
+                var address = AudioInputs.volumeAddress(element)
+                return AudioObjectAddPropertyListenerBlock(input.id, &address, .main, volumeChanged) == noErr
+            }
+            // 初めて見るマイクは、現在の感度を基準として記憶する
+            if savedVolumes[input.device.uid] == nil, let now = AudioInputs.volume(of: input.id) {
+                savedVolumes[input.device.uid] = now
+            }
+        }
+        defaults.set(savedVolumes, forKey: "inputVolumes")
+    }
+
+    private func recordVolumes() {
+        guard Date() >= volumeSettleUntil else { return }
+        var changed = false
+        for input in AudioInputs.available() {
+            if let now = AudioInputs.volume(of: input.id), savedVolumes[input.device.uid] != now {
+                savedVolumes[input.device.uid] = now
+                changed = true
+            }
+        }
+        if changed { defaults.set(savedVolumes, forKey: "inputVolumes") }
     }
 
     private func scheduleRefresh() {
+        volumeSettleUntil = Date().addingTimeInterval(Self.volumeSettleInterval)
         update?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.refresh() }
         update = work
@@ -72,6 +140,13 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
             select(preferred)
         } else if automatic {
             selectionError = nil
+        }
+        watchVolumes(inputs)
+        restoreVolumes(inputs)
+        // 遅れて初期化される場合に備えて、落ち着いた頃にもう一度復元する
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.volumeSettleInterval - 0.5) { [weak self] in
+            guard let self else { return }
+            self.restoreVolumes(AudioInputs.available())
         }
         updateTooltip()
         refreshMeter()
@@ -173,6 +248,21 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let meterMessage {
             menu.addItem(NSMenuItem(title: meterMessage, action: nil, keyEquivalent: ""))
         }
+        if let device = inputs.first(where: { $0.id == current }),
+           let volume = AudioInputs.volume(of: device.id) {
+            sliderDevice = device
+            let slider = NSSlider(value: Double(volume), minValue: 0, maxValue: 1,
+                                  target: self, action: #selector(volumeSliderChanged(_:)))
+            slider.isContinuous = true
+            slider.frame = NSRect(x: 15, y: 2, width: 165, height: 18)
+            slider.setAccessibilityLabel("入力感度")
+            let view = NSView(frame: NSRect(x: 0, y: 0, width: 195, height: 22))
+            view.addSubview(slider)
+            let sliderItem = NSMenuItem(title: "入力感度", action: nil, keyEquivalent: "")
+            sliderItem.view = view
+            menu.addItem(NSMenuItem(title: "入力感度（変更は自動で保存）", action: nil, keyEquivalent: ""))
+            menu.addItem(sliderItem)
+        }
         let meterToggle = item("入力レベルを表示", #selector(toggleMeter))
         meterToggle.state = meterEnabled ? .on : .off
         menu.addItem(meterToggle)
@@ -236,6 +326,14 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.target = self
         item.representedObject = uid
         return item
+    }
+
+    @objc private func volumeSliderChanged(_ sender: NSSlider) {
+        guard let device = sliderDevice else { return }
+        let value = Float(sender.doubleValue)
+        AudioInputs.setVolume(value, of: device.id)
+        savedVolumes[device.device.uid] = value
+        defaults.set(savedVolumes, forKey: "inputVolumes")
     }
 
     @objc private func toggleAutomatic() {

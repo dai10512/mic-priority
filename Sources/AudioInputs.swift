@@ -91,4 +91,46 @@ enum AudioInputs {
         var id = input.id
         return AudioObjectSetPropertyData(system, &address, 0, nil, UInt32(MemoryLayout<AudioDeviceID>.size), &id)
     }
+
+    // MARK: 入力音量（感度）
+
+    static func volumeAddress(_ element: UInt32) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyVolumeScalar, mScope: kAudioDevicePropertyScopeInput,
+            mElement: element
+        )
+    }
+
+    /// 入力音量を持つ要素。メイン要素があればそれだけ、なければ左右チャンネル。
+    static func volumeElements(of id: AudioDeviceID) -> [UInt32] {
+        let candidates: [UInt32] = [kAudioObjectPropertyElementMain, 1, 2]
+        let found = candidates.filter { element in
+            var address = volumeAddress(element)
+            return AudioObjectHasProperty(id, &address)
+        }
+        return found.contains(kAudioObjectPropertyElementMain) ? [kAudioObjectPropertyElementMain] : found
+    }
+
+    static func volume(of id: AudioDeviceID) -> Float? {
+        guard let element = volumeElements(of: id).first else { return nil }
+        var address = volumeAddress(element)
+        var value: Float32 = 0
+        var size = UInt32(MemoryLayout<Float32>.size)
+        return AudioObjectGetPropertyData(id, &address, 0, nil, &size, &value) == noErr ? value : nil
+    }
+
+    @discardableResult
+    static func setVolume(_ volume: Float, of id: AudioDeviceID) -> Bool {
+        var ok = false
+        for element in volumeElements(of: id) {
+            var address = volumeAddress(element)
+            var settable: DarwinBoolean = false
+            guard AudioObjectIsPropertySettable(id, &address, &settable) == noErr, settable.boolValue else { continue }
+            var value = Float32(volume)
+            if AudioObjectSetPropertyData(id, &address, 0, nil, UInt32(MemoryLayout<Float32>.size), &value) == noErr {
+                ok = true
+            }
+        }
+        return ok
+    }
 }
