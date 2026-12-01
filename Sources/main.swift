@@ -71,9 +71,9 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         listeners = []
     }
 
+    /// 未登録の監視だけを追加する。失敗した分は、次の更新で再試行する。
     private func registerSystemListeners() {
-        unregisterSystemListeners()
-        for selector in AudioInputs.monitoredSelectors {
+        for selector in AudioInputs.monitoredSelectors where !listeners.contains(selector) {
             var address = AudioInputs.systemProperty(selector)
             if AudioObjectAddPropertyListenerBlock(AudioInputs.system, &address, .main, audioChanged) == noErr {
                 listeners.append(selector)
@@ -84,6 +84,7 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Core Audioのサービスが再起動したら、すべての監視を張り直す
     private func rebuildListeners() {
         for id in Array(volumeWatches.keys) { unwatchVolume(id) }
+        unregisterSystemListeners()
         registerSystemListeners()
     }
 
@@ -124,8 +125,9 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for id in Array(volumeWatches.keys) where !ids.contains(id) { unwatchVolume(id) }
         for input in inputs {
             let id = input.id
-            var watch = volumeWatches[id] ?? VolumeWatch(elements: []) { [weak self] _, _ in
-                self?.volumeDidChange(id)
+            var watch = volumeWatches[id] ?? VolumeWatch(elements: []) { [weak self] count, addresses in
+                let element = count > 0 ? addresses.pointee.mElement : kAudioObjectPropertyElementMain
+                self?.volumeDidChange(id, element: element)
             }
             for element in AudioInputs.volumeElements(of: id) where !watch.elements.contains(element) {
                 var address = AudioInputs.volumeAddress(element)
@@ -139,10 +141,10 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// 感度が変わったとき、それが現在の入力のものなら記憶する。
     /// 記憶するのは、ユーザーが実際に調整した現在の入力だけ（接続しただけの機器は記録しない）。
-    private func volumeDidChange(_ id: AudioDeviceID) {
+    private func volumeDidChange(_ id: AudioDeviceID, element: UInt32) {
         guard Date() >= volumeSettleUntil, id == AudioInputs.current(),
               let input = AudioInputs.available().first(where: { $0.id == id }),
-              let now = AudioInputs.volume(of: id),
+              let now = AudioInputs.readVolume(element, of: id),
               savedVolumes[input.device.uid] != now else { return }
         savedVolumes[input.device.uid] = now
         defaults.set(savedVolumes, forKey: "inputVolumes")
@@ -151,6 +153,7 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func scheduleRefresh(rebuild: Bool = false) {
         if rebuild { needsRebuild = true }
         volumeSettleUntil = Date().addingTimeInterval(Self.volumeSettleInterval)
+        finalRestore?.cancel()
         update?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.refresh() }
         update = work
@@ -161,6 +164,8 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if needsRebuild {
             needsRebuild = false
             rebuildListeners()
+        } else if listeners.count < AudioInputs.monitoredSelectors.count {
+            registerSystemListeners()
         }
         let inputs = AudioInputs.available()
         let current = AudioInputs.current()

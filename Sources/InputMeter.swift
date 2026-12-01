@@ -41,10 +41,14 @@ final class InputMeter {
         isRunning = true
         configObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.stop()
-                self?.onInterrupted?()
+        ) { [weak self, weak engine] _ in
+            // 通知の処理中にエンジンを破棄するとデッドロックし得るため、次のループで止める
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, let engine, self.engine === engine else { return }
+                    self.stop()
+                    self.onInterrupted?()
+                }
             }
         }
         return true

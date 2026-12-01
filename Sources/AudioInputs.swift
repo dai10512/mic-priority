@@ -111,7 +111,7 @@ enum AudioInputs {
         return found.contains(kAudioObjectPropertyElementMain) ? [kAudioObjectPropertyElementMain] : found
     }
 
-    private static func readVolume(_ element: UInt32, of id: AudioDeviceID) -> Float? {
+    static func readVolume(_ element: UInt32, of id: AudioDeviceID) -> Float? {
         var address = volumeAddress(element)
         var value: Float32 = 0
         var size = UInt32(MemoryLayout<Float32>.size)
@@ -142,15 +142,25 @@ enum AudioInputs {
     static func setVolume(_ volume: Float, of id: AudioDeviceID) -> Bool {
         let elements = volumeElements(of: id)
         guard !elements.isEmpty else { return false }
-        for element in elements {
-            var address = volumeAddress(element)
-            var settable: DarwinBoolean = false
-            guard AudioObjectIsPropertySettable(id, &address, &settable) == noErr, settable.boolValue else { return false }
-            var value = Float32(volume)
-            guard AudioObjectSetPropertyData(id, &address, 0, nil, UInt32(MemoryLayout<Float32>.size), &value) == noErr
-            else { return false }
+        let originals = elements.map { readVolume($0, of: id) }
+        for (index, element) in elements.enumerated() {
+            if !write(volume, element: element, of: id) {
+                // 途中で失敗したら、書き込み済みの要素を元に戻す
+                for (done, original) in zip(elements[..<index], originals) {
+                    if let original { _ = write(original, element: done, of: id) }
+                }
+                return false
+            }
         }
         return true
+    }
+
+    private static func write(_ volume: Float, element: UInt32, of id: AudioDeviceID) -> Bool {
+        var address = volumeAddress(element)
+        var settable: DarwinBoolean = false
+        guard AudioObjectIsPropertySettable(id, &address, &settable) == noErr, settable.boolValue else { return false }
+        var value = Float32(volume)
+        return AudioObjectSetPropertyData(id, &address, 0, nil, UInt32(MemoryLayout<Float32>.size), &value) == noErr
     }
 
     /// 既定の入力に設定できるか。読み取れない場合は設定できるものとして扱う。
