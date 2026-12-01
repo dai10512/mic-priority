@@ -49,7 +49,8 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         meterBar.maxValue = 1
         meterBar.setAccessibilityLabel("マイクの入力レベル")
         meter.onLevel = { [weak self] level in self?.showLevel(level) }
-        meterEnabled = defaults.bool(forKey: "meterEnabled")
+        // 入力レベルの表示は、起動のたびにオフから始める（マイクを勝手に取得しない）
+        defaults.removeObject(forKey: "meterEnabled")
         showLevel(0)
         for selector in AudioInputs.monitoredSelectors {
             var address = AudioInputs.systemProperty(selector)
@@ -105,24 +106,18 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 var address = AudioInputs.volumeAddress(element)
                 return AudioObjectAddPropertyListenerBlock(input.id, &address, .main, volumeChanged) == noErr
             }
-            // 初めて見るマイクは、現在の感度を基準として記憶する
-            if savedVolumes[input.device.uid] == nil, let now = AudioInputs.volume(of: input.id) {
-                savedVolumes[input.device.uid] = now
-            }
         }
-        defaults.set(savedVolumes, forKey: "inputVolumes")
     }
 
     private func recordVolumes() {
         guard Date() >= volumeSettleUntil else { return }
-        var changed = false
-        for input in AudioInputs.available() {
-            if let now = AudioInputs.volume(of: input.id), savedVolumes[input.device.uid] != now {
-                savedVolumes[input.device.uid] = now
-                changed = true
-            }
-        }
-        if changed { defaults.set(savedVolumes, forKey: "inputVolumes") }
+        // 記憶するのは、ユーザーが実際に調整した現在の入力だけ（接続しただけの機器は記録しない）
+        guard let current = AudioInputs.current(),
+              let input = AudioInputs.available().first(where: { $0.id == current }),
+              let now = AudioInputs.volume(of: input.id),
+              savedVolumes[input.device.uid] != now else { return }
+        savedVolumes[input.device.uid] = now
+        defaults.set(savedVolumes, forKey: "inputVolumes")
     }
 
     private func scheduleRefresh() {
@@ -156,7 +151,6 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard meterEnabled else { return }
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
             meterEnabled = false
-            defaults.set(false, forKey: "meterEnabled")
             meterMessage = "マイクへのアクセス許可が必要です"
             meter.stop()
             return
@@ -192,7 +186,6 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if meterEnabled {
             meterEnabled = false
             meterMessage = nil
-            defaults.set(false, forKey: "meterEnabled")
             meter.stop()
             return
         }
@@ -203,7 +196,6 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard let self else { return }
                 self.requestingMeterPermission = false
                 self.meterEnabled = allowed
-                self.defaults.set(allowed, forKey: "meterEnabled")
                 self.meterMessage = allowed ? nil : "システム設定の「マイク」でアクセスを許可してください"
                 self.refreshMeter()
             }
