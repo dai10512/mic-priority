@@ -111,26 +111,57 @@ enum AudioInputs {
         return found.contains(kAudioObjectPropertyElementMain) ? [kAudioObjectPropertyElementMain] : found
     }
 
-    static func volume(of id: AudioDeviceID) -> Float? {
-        guard let element = volumeElements(of: id).first else { return nil }
+    private static func readVolume(_ element: UInt32, of id: AudioDeviceID) -> Float? {
         var address = volumeAddress(element)
         var value: Float32 = 0
         var size = UInt32(MemoryLayout<Float32>.size)
         return AudioObjectGetPropertyData(id, &address, 0, nil, &size, &value) == noErr ? value : nil
     }
 
-    @discardableResult
-    static func setVolume(_ volume: Float, of id: AudioDeviceID) -> Bool {
-        var ok = false
-        for element in volumeElements(of: id) {
+    static func volume(of id: AudioDeviceID) -> Float? {
+        volumeElements(of: id).first.flatMap { readVolume($0, of: id) }
+    }
+
+    /// 全要素（左右など）の現在値
+    static func volumes(of id: AudioDeviceID) -> [Float] {
+        volumeElements(of: id).compactMap { readVolume($0, of: id) }
+    }
+
+    /// 感度を持ち、そのすべての要素をmacOSから書き換えられるか
+    static func isVolumeSettable(_ id: AudioDeviceID) -> Bool {
+        let elements = volumeElements(of: id)
+        return !elements.isEmpty && elements.allSatisfy { element in
             var address = volumeAddress(element)
             var settable: DarwinBoolean = false
-            guard AudioObjectIsPropertySettable(id, &address, &settable) == noErr, settable.boolValue else { continue }
-            var value = Float32(volume)
-            if AudioObjectSetPropertyData(id, &address, 0, nil, UInt32(MemoryLayout<Float32>.size), &value) == noErr {
-                ok = true
-            }
+            return AudioObjectIsPropertySettable(id, &address, &settable) == noErr && settable.boolValue
         }
-        return ok
+    }
+
+    /// すべての要素に書き込めたときだけ true
+    @discardableResult
+    static func setVolume(_ volume: Float, of id: AudioDeviceID) -> Bool {
+        let elements = volumeElements(of: id)
+        guard !elements.isEmpty else { return false }
+        for element in elements {
+            var address = volumeAddress(element)
+            var settable: DarwinBoolean = false
+            guard AudioObjectIsPropertySettable(id, &address, &settable) == noErr, settable.boolValue else { return false }
+            var value = Float32(volume)
+            guard AudioObjectSetPropertyData(id, &address, 0, nil, UInt32(MemoryLayout<Float32>.size), &value) == noErr
+            else { return false }
+        }
+        return true
+    }
+
+    /// 既定の入力に設定できるか。読み取れない場合は設定できるものとして扱う。
+    static func canBeDefaultInput(_ id: AudioDeviceID) -> Bool {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceCanBeDefaultDevice, mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var value: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &value) == noErr else { return true }
+        return value != 0
     }
 }

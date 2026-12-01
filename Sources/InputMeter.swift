@@ -10,6 +10,9 @@ final class InputMeter {
     private(set) var deviceID: AudioDeviceID?
     private(set) var isRunning = false
     var onLevel: ((Float) -> Void)?
+    /// サンプルレート変更などでエンジンが止まったときに呼ばれる（メーターは停止済み）
+    var onInterrupted: (() -> Void)?
+    private var configObserver: NSObjectProtocol?
 
     func start(deviceID: AudioDeviceID) -> Bool {
         if self.deviceID == deviceID, engine?.isRunning == true { return true }
@@ -36,11 +39,23 @@ final class InputMeter {
         self.engine = engine
         self.deviceID = deviceID
         isRunning = true
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.stop()
+                self?.onInterrupted?()
+            }
+        }
         return true
     }
 
     func stop() {
         generation += 1
+        if let configObserver {
+            NotificationCenter.default.removeObserver(configObserver)
+            self.configObserver = nil
+        }
         if let engine {
             engine.stop()
             engine.inputNode.removeTap(onBus: 0)
