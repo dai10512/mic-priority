@@ -161,3 +161,7 @@ defaults delete jp.osanai.mic-priority
 | `Sources/InputMeter.swift` | 入力レベルの計測 |
 | `Info.plist` | アプリ情報とマイク使用の説明文 |
 | `build.sh` | ビルドと署名 |
+
+## ライセンス
+
+[MIT License](LICENSE)
