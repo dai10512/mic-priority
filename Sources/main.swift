@@ -16,6 +16,12 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var meterEnabled = false
     private var requestingMeterPermission = false
     private var meterMessage: String?
+    /// 画面が消えている間はマイクを解放する（取得中はMacがアイドルスリープしないため）
+    private var screensAsleep = false
+    /// 保存されたオン・オフの設定。未設定ならオン
+    private var meterPreferred: Bool {
+        defaults.object(forKey: "meterEnabled") == nil || defaults.bool(forKey: "meterEnabled")
+    }
     private var shownBars: Int?
     private var listeners: [AudioObjectPropertySelector] = []
     private var savedVolumes: [String: Float] = [:]
@@ -38,8 +44,9 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        if let saved = defaults.dictionary(forKey: "inputVolumes") as? [String: Float] {
-            savedVolumes = saved
+        if let saved = defaults.dictionary(forKey: "inputVolumes") {
+            savedVolumes = saved.compactMapValues { ($0 as? NSNumber)?.floatValue }
+                .filter { (0...1).contains($0.value) }
         }
         automatic = defaults.bool(forKey: "automatic")
         if let saved = defaults.data(forKey: "priority"),
@@ -56,11 +63,18 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         meterBar.setAccessibilityLabel("マイクの入力レベル")
         meter.onLevel = { [weak self] level in self?.showLevel(level) }
         meter.onInterrupted = { [weak self] in self?.refreshMeter() }
-        // 入力レベルの表示は、起動のたびにオフから始める（マイクを勝手に取得しない）
-        defaults.removeObject(forKey: "meterEnabled")
         showLevel(0)
         registerSystemListeners()
+        let workspace = NSWorkspace.shared.notificationCenter
+        workspace.addObserver(self, selector: #selector(screensDidSleep),
+                              name: NSWorkspace.screensDidSleepNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(screensDidWake),
+                              name: NSWorkspace.screensDidWakeNotification, object: nil)
         refresh()
+        // 入力レベルの表示は初期状態でオン。ユーザーがオフにした場合は、次回の起動後もオフのまま
+        if meterPreferred {
+            enableMeter()
+        }
     }
 
     private func unregisterSystemListeners() {
@@ -206,7 +220,7 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func refreshMeter() {
-        guard meterEnabled else { return }
+        guard meterEnabled, !screensAsleep else { return }
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
             meterEnabled = false
             meterMessage = "マイクへのアクセス許可が必要です"
@@ -240,20 +254,37 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    @objc private func screensDidSleep() {
+        screensAsleep = true
+        meter.stop()
+    }
+
+    @objc private func screensDidWake() {
+        screensAsleep = false
+        refreshMeter()
+    }
+
     @objc private func toggleMeter() {
-        if meterEnabled {
+        if meterPreferred {
             meterEnabled = false
             meterMessage = nil
             meter.stop()
+            defaults.set(false, forKey: "meterEnabled")
             return
         }
+        defaults.set(true, forKey: "meterEnabled")
+        enableMeter()
+    }
+
+    private func enableMeter() {
         guard !requestingMeterPermission else { return }
         requestingMeterPermission = true
         AVCaptureDevice.requestAccess(for: .audio) { [weak self] allowed in
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.requestingMeterPermission = false
-                self.meterEnabled = allowed
+                // 許可を待つ間にオフへ切り替えられた場合は、取得を始めない
+                self.meterEnabled = allowed && self.meterPreferred
                 self.meterMessage = allowed ? nil : "システム設定の「マイク」でアクセスを許可してください"
                 self.refreshMeter()
             }
@@ -313,7 +344,7 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(sliderItem)
         }
         let meterToggle = item("入力レベルを表示", #selector(toggleMeter))
-        meterToggle.state = meterEnabled ? .on : .off
+        meterToggle.state = meterPreferred ? .on : .off
         menu.addItem(meterToggle)
         if let selectionError {
             menu.addItem(NSMenuItem(title: selectionError, action: nil, keyEquivalent: ""))
