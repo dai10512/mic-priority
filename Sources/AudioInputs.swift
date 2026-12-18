@@ -86,6 +86,35 @@ enum AudioInputs {
         return status == noErr && id != kAudioObjectUnknown ? id : nil
     }
 
+    /// どこかのアプリがこのマイクから入力を取っているか（マイクを開かずに分かる）
+    static func isInUse(_ id: AudioDeviceID) -> Bool {
+        readUInt32(kAudioDevicePropertyDeviceIsRunningSomewhere, from: id).map { $0 != 0 } ?? false
+    }
+
+    /// このアプリ以外に、マイクから入力を取っているプロセスがあるか。
+    /// 自分の入力メーターを除いて判定するため、プロセスごとの状態を見る（macOS 14.2 以降）。
+    /// 判定できない環境では nil。
+    static func othersUsingInput() -> Bool? {
+        guard #available(macOS 14.2, *) else { return nil }
+        var address = systemProperty(kAudioHardwarePropertyProcessObjectList)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr else { return nil }
+        var processes = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &processes) == noErr else { return nil }
+        let me = getpid()
+        for process in processes {
+            var pidAddress = systemProperty(kAudioProcessPropertyPID)
+            var pid: pid_t = 0
+            var pidSize = UInt32(MemoryLayout<pid_t>.size)
+            guard AudioObjectGetPropertyData(process, &pidAddress, 0, nil, &pidSize, &pid) == noErr,
+                  pid != me else { continue }
+            if readUInt32(kAudioProcessPropertyIsRunningInput, from: process) ?? 0 != 0 {
+                return true
+            }
+        }
+        return false
+    }
+
     static func select(_ input: ConnectedInput) -> OSStatus {
         var address = systemProperty(kAudioHardwarePropertyDefaultInputDevice)
         var id = input.id

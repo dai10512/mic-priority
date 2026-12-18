@@ -100,13 +100,18 @@ final class InputMeter {
 
 @MainActor
 enum MeterIcon {
-    static let images: [NSImage] = (0...4).map { activeBars in
+    /// 使用中：塗りつぶしのマイクと、入力レベルのバー（0〜4本）
+    static let images: [NSImage] = (0...4).map { draw(mic: "mic.fill", activeBars: $0, dimAlpha: 0.24) }
+    /// 使っていないとき：同じ幅で、マイクの輪郭とごく薄いバー（幅を変えずにメニューバーを揺らさない）
+    static let idle = draw(mic: "mic", activeBars: 0, dimAlpha: 0.1)
+
+    private static func draw(mic symbol: String, activeBars: Int, dimAlpha: CGFloat) -> NSImage {
         let size = NSSize(width: 31, height: 18)
         let image = NSImage(size: size, flipped: false) { _ in
-            let mic = NSImage(systemSymbolName: "mic", accessibilityDescription: nil)
+            let mic = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
             mic?.draw(in: NSRect(x: 0, y: 1, width: 13, height: 16))
             for index in 0..<4 {
-                NSColor.black.withAlphaComponent(index < activeBars ? 1 : 0.24).setFill()
+                NSColor.black.withAlphaComponent(index < activeBars ? 1 : dimAlpha).setFill()
                 NSBezierPath(
                     roundedRect: NSRect(x: 15 + index * 4, y: 3, width: 3, height: 4 + index * 3),
                     xRadius: 1, yRadius: 1
