@@ -97,3 +97,24 @@ final class InputMeter {
         }
     }
 }
+
+@MainActor
+enum MeterIcon {
+    static let images: [NSImage] = (0...4).map { activeBars in
+        let size = NSSize(width: 31, height: 18)
+        let image = NSImage(size: size, flipped: false) { _ in
+            let mic = NSImage(systemSymbolName: "mic", accessibilityDescription: nil)
+            mic?.draw(in: NSRect(x: 0, y: 1, width: 13, height: 16))
+            for index in 0..<4 {
+                NSColor.black.withAlphaComponent(index < activeBars ? 1 : 0.24).setFill()
+                NSBezierPath(
+                    roundedRect: NSRect(x: 15 + index * 4, y: 3, width: 3, height: 4 + index * 3),
+                    xRadius: 1, yRadius: 1
+                ).fill()
+            }
+            return true
+        }
+        image.isTemplate = true
+        return image
+    }
+}

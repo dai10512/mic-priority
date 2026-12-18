@@ -22,11 +22,18 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var meterPreferred: Bool {
         defaults.object(forKey: "meterEnabled") == nil || defaults.bool(forKey: "meterEnabled")
     }
-    /// メニューを開いている間だけ入力レベルを取る（常にマイクを開くと coreaudiod が重くなるため）
+    /// 入力レベルを取るのは、メニューを開いている間と、ほかのアプリがマイクを使っている間だけ
+    /// （常にマイクを開くと coreaudiod が重くなるため）
     private var menuOpen = false
-    /// 「使用中」の監視をしているマイクと、解除に使うブロック
+    /// 既定入力の「使用中」の監視をしているマイクと、解除に使うブロック
     private var usageWatch: (id: AudioDeviceID, block: AudioObjectPropertyListenerBlock)?
-    private var shownInUse: Bool?
+    /// このアプリ以外がマイクを使っているか
+    private var othersUsing = false
+    /// 既定入力のマイクがどこかで使われているか（アイコンの塗りつぶしに使う）
+    private var deviceInUse = false
+    /// ほかのアプリが使っている間だけ、使い終わりを確かめる
+    private var usageTimer: Timer?
+    private var shownIcon: String?
     private var listeners: [AudioObjectPropertySelector] = []
     private var savedVolumes: [String: Float] = [:]
     private var volumeWatches: [AudioDeviceID: VolumeWatch] = [:]
@@ -113,6 +120,7 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         unregisterSystemListeners()
         for id in Array(volumeWatches.keys) { unwatchVolume(id) }
         unwatchUsage()
+        usageTimer?.invalidate()
     }
 
     // MARK: マイクの使用中表示
@@ -131,13 +139,34 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if usageWatch?.id != current {
             unwatchUsage()
             if let current {
-                let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.updateIcon() }
+                let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.updateUsage() }
                 var address = Self.usageAddress
                 if AudioObjectAddPropertyListenerBlock(current, &address, .main, block) == noErr {
                     usageWatch = (current, block)
                 }
             }
         }
+        updateUsage()
+    }
+
+    /// 使われ始めは既定入力のリスナーで分かる。自分のメーターが動いている間は
+    /// リスナーの値が変わらないため、使い終わりは2秒おきに確かめる（使っている間だけ）。
+    private func updateUsage() {
+        let deviceRunning = usageWatch.map { AudioInputs.isInUse($0.id) } ?? false
+        let others = AudioInputs.othersUsingInput()
+        othersUsing = (others ?? false) && deviceRunning
+        deviceInUse = others.map { $0 && deviceRunning } ?? deviceRunning
+        if othersUsing, usageTimer == nil {
+            let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.updateUsage() }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            usageTimer = timer
+        } else if !othersUsing {
+            usageTimer?.invalidate()
+            usageTimer = nil
+        }
+        refreshMeter()
         updateIcon()
     }
 
@@ -253,7 +282,7 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func refreshMeter() {
-        guard meterEnabled, menuOpen, !screensAsleep else {
+        guard meterEnabled, menuOpen || othersUsing, !screensAsleep else {
             meter.stop()
             return
         }
@@ -269,21 +298,32 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         meterMessage = meter.start(deviceID: current) ? nil : "入力メーターを開始できませんでした"
+        updateIcon()
     }
 
     private func showLevel(_ level: Float) {
         meterBar.doubleValue = Double(level)
+        updateIcon()
     }
 
-    /// アイコンは、既定入力のマイクがどこかで使われている間だけ塗りつぶしにする
+    /// ほかのアプリがマイクを使っている間は、音を拾えているかをバーで出す。
+    /// メーターがオフなら塗りつぶしのマイク、使われていなければふつうのマイク。
     private func updateIcon() {
-        let inUse = usageWatch.map { AudioInputs.isInUse($0.id) } ?? false
-        if inUse == shownInUse, statusItem.button?.image != nil { return }
-        shownInUse = inUse
-        statusItem.button?.image = NSImage(
-            systemSymbolName: inUse ? "mic.fill" : "mic",
-            accessibilityDescription: inUse ? "マイク使用中" : "マイク"
-        )
+        let bars = othersUsing && meter.isRunning ? Int(ceil(meterBar.doubleValue * 4)) : nil
+        let key = bars.map { "bars\($0)" } ?? (deviceInUse ? "mic.fill" : "mic")
+        if key == shownIcon, statusItem.button?.image != nil { return }
+        shownIcon = key
+        if let bars {
+            statusItem.length = 39
+            statusItem.button?.image = MeterIcon.images[bars]
+            statusItem.button?.image?.accessibilityDescription = "マイク使用中・入力レベル\(bars)"
+        } else {
+            statusItem.length = NSStatusItem.squareLength
+            statusItem.button?.image = NSImage(
+                systemSymbolName: key,
+                accessibilityDescription: deviceInUse ? "マイク使用中" : "マイク"
+            )
+        }
     }
 
     @objc private func screensDidSleep() {
@@ -410,7 +450,8 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuDidClose(_ menu: NSMenu) {
         menuOpen = false
-        meter.stop()
+        refreshMeter()
+        updateIcon()
     }
 
     private func priorityMenu(_ inputs: [ConnectedInput]) -> NSMenu {
