@@ -313,16 +313,17 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let key = bars.map { "bars\($0)" } ?? (deviceInUse ? "mic.fill" : "mic")
         if key == shownIcon, statusItem.button?.image != nil { return }
         shownIcon = key
+        // 幅はいつも同じにする（音声入力の開始・終了でメニューバーのほかのアイコンを動かさない）
+        statusItem.length = 39
         if let bars {
-            statusItem.length = 39
             statusItem.button?.image = MeterIcon.images[bars]
             statusItem.button?.image?.accessibilityDescription = "マイク使用中・入力レベル\(bars)"
+        } else if deviceInUse {
+            statusItem.button?.image = MeterIcon.images[0]
+            statusItem.button?.image?.accessibilityDescription = "マイク使用中"
         } else {
-            statusItem.length = NSStatusItem.squareLength
-            statusItem.button?.image = NSImage(
-                systemSymbolName: key,
-                accessibilityDescription: deviceInUse ? "マイク使用中" : "マイク"
-            )
+            statusItem.button?.image = MeterIcon.idle
+            statusItem.button?.image?.accessibilityDescription = "マイク"
         }
     }
 
