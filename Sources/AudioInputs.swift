@@ -94,6 +94,10 @@ enum AudioInputs {
     /// このアプリ以外に、マイクから入力を取っているプロセスがあるか。
     /// 自分の入力メーターを除いて判定するため、プロセスごとの状態を見る（macOS 14.2 以降）。
     /// 判定できない環境では nil。
+    /// 「Hey Siri」の待ち受けなど、常にマイクを開いている macOS の音声認識は数えない
+    /// （数えると入力メーターがずっと動き続ける）。
+    static let alwaysListening: Set<String> = ["corespeechd"]
+
     static func othersUsingInput() -> Bool? {
         guard #available(macOS 14.2, *) else { return nil }
         var address = systemProperty(kAudioHardwarePropertyProcessObjectList)
@@ -107,12 +111,18 @@ enum AudioInputs {
             var pid: pid_t = 0
             var pidSize = UInt32(MemoryLayout<pid_t>.size)
             guard AudioObjectGetPropertyData(process, &pidAddress, 0, nil, &pidSize, &pid) == noErr,
-                  pid != me else { continue }
+                  pid != me, !alwaysListening.contains(processName(pid)) else { continue }
             if readUInt32(kAudioProcessPropertyIsRunningInput, from: process) ?? 0 != 0 {
                 return true
             }
         }
         return false
+    }
+
+    private static func processName(_ pid: pid_t) -> String {
+        var buffer = [CChar](repeating: 0, count: 256)
+        guard proc_name(pid, &buffer, UInt32(buffer.count)) > 0 else { return "" }
+        return String(cString: buffer)
     }
 
     static func select(_ input: ConnectedInput) -> OSStatus {
