@@ -22,7 +22,11 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var meterPreferred: Bool {
         defaults.object(forKey: "meterEnabled") == nil || defaults.bool(forKey: "meterEnabled")
     }
-    private var shownBars: Int?
+    /// メニューを開いている間だけ入力レベルを取る（常にマイクを開くと coreaudiod が重くなるため）
+    private var menuOpen = false
+    /// 「使用中」の監視をしているマイクと、解除に使うブロック
+    private var usageWatch: (id: AudioDeviceID, block: AudioObjectPropertyListenerBlock)?
+    private var shownInUse: Bool?
     private var listeners: [AudioObjectPropertySelector] = []
     private var savedVolumes: [String: Float] = [:]
     private var volumeWatches: [AudioDeviceID: VolumeWatch] = [:]
@@ -71,7 +75,7 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         workspace.addObserver(self, selector: #selector(screensDidWake),
                               name: NSWorkspace.screensDidWakeNotification, object: nil)
         refresh()
-        // 入力レベルの表示は初期状態でオン。ユーザーがオフにした場合は、次回の起動後もオフのまま
+        // メニュー内の入力レベルは初期状態でオン。ユーザーがオフにした場合は、次回の起動後もオフのまま
         if meterPreferred {
             enableMeter()
         }
@@ -98,6 +102,7 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Core Audioのサービスが再起動したら、すべての監視を張り直す
     private func rebuildListeners() {
         for id in Array(volumeWatches.keys) { unwatchVolume(id) }
+        unwatchUsage()
         unregisterSystemListeners()
         registerSystemListeners()
     }
@@ -107,6 +112,33 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         meter.stop()
         unregisterSystemListeners()
         for id in Array(volumeWatches.keys) { unwatchVolume(id) }
+        unwatchUsage()
+    }
+
+    // MARK: マイクの使用中表示
+
+    private static let usageAddress = AudioInputs.systemProperty(kAudioDevicePropertyDeviceIsRunningSomewhere)
+
+    private func unwatchUsage() {
+        guard let watch = usageWatch else { return }
+        var address = Self.usageAddress
+        AudioObjectRemovePropertyListenerBlock(watch.id, &address, .main, watch.block)
+        usageWatch = nil
+    }
+
+    /// 既定入力のマイクが使われているかを監視する。既定入力が変わったら付け替える。
+    private func watchUsage(_ current: AudioDeviceID?) {
+        if usageWatch?.id != current {
+            unwatchUsage()
+            if let current {
+                let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.updateIcon() }
+                var address = Self.usageAddress
+                if AudioObjectAddPropertyListenerBlock(current, &address, .main, block) == noErr {
+                    usageWatch = (current, block)
+                }
+            }
+        }
+        updateIcon()
     }
 
     // MARK: 入力感度の記憶と復元
@@ -196,6 +228,7 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         finalRestore = work
         let wait = max(0.5, volumeSettleUntil.timeIntervalSinceNow + 0.2)
         DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: work)
+        watchUsage(current)
         updateTooltip()
         refreshMeter()
     }
@@ -220,7 +253,10 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func refreshMeter() {
-        guard meterEnabled, !screensAsleep else { return }
+        guard meterEnabled, menuOpen, !screensAsleep else {
+            meter.stop()
+            return
+        }
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
             meterEnabled = false
             meterMessage = "マイクへのアクセス許可が必要です"
@@ -233,25 +269,21 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         meterMessage = meter.start(deviceID: current) ? nil : "入力メーターを開始できませんでした"
-        updateMeterIcon()
     }
 
     private func showLevel(_ level: Float) {
         meterBar.doubleValue = Double(level)
-        updateMeterIcon()
     }
 
-    private func updateMeterIcon() {
-        let bars = meterEnabled && meter.isRunning ? Int(ceil(meterBar.doubleValue * 4)) : nil
-        if bars == shownBars, statusItem.button?.image != nil { return }
-        shownBars = bars
-        if let bars {
-            statusItem.length = 39
-            statusItem.button?.image = MeterIcon.images[bars]
-        } else {
-            statusItem.length = NSStatusItem.squareLength
-            statusItem.button?.image = NSImage(systemSymbolName: "mic", accessibilityDescription: nil)
-        }
+    /// アイコンは、既定入力のマイクがどこかで使われている間だけ塗りつぶしにする
+    private func updateIcon() {
+        let inUse = usageWatch.map { AudioInputs.isInUse($0.id) } ?? false
+        if inUse == shownInUse, statusItem.button?.image != nil { return }
+        shownInUse = inUse
+        statusItem.button?.image = NSImage(
+            systemSymbolName: inUse ? "mic.fill" : "mic",
+            accessibilityDescription: inUse ? "マイク使用中" : "マイク"
+        )
     }
 
     @objc private func screensDidSleep() {
@@ -311,6 +343,8 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
+        menuOpen = true
+        refreshMeter()
         menu.removeAllItems()
         let inputs = AudioInputs.available()
         let current = AudioInputs.current()
@@ -343,7 +377,7 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(NSMenuItem(title: "入力感度（変更は自動で保存）", action: nil, keyEquivalent: ""))
             menu.addItem(sliderItem)
         }
-        let meterToggle = item("入力レベルを表示", #selector(toggleMeter))
+        let meterToggle = item("メニューに入力レベルを表示", #selector(toggleMeter))
         meterToggle.state = meterPreferred ? .on : .off
         menu.addItem(meterToggle)
         if let selectionError {
@@ -372,6 +406,11 @@ final class MicMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         priorityItem.submenu = priorityMenu(inputs)
         menu.addItem(priorityItem)
         menu.addItem(item("終了", #selector(quit)))
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        menuOpen = false
+        meter.stop()
     }
 
     private func priorityMenu(_ inputs: [ConnectedInput]) -> NSMenu {

@@ -86,6 +86,11 @@ enum AudioInputs {
         return status == noErr && id != kAudioObjectUnknown ? id : nil
     }
 
+    /// どこかのアプリがこのマイクから入力を取っているか（マイクを開かずに分かる）
+    static func isInUse(_ id: AudioDeviceID) -> Bool {
+        readUInt32(kAudioDevicePropertyDeviceIsRunningSomewhere, from: id).map { $0 != 0 } ?? false
+    }
+
     static func select(_ input: ConnectedInput) -> OSStatus {
         var address = systemProperty(kAudioHardwarePropertyDefaultInputDevice)
         var id = input.id
