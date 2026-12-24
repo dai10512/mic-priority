@@ -101,15 +101,44 @@ final class InputMeter {
 @MainActor
 enum MeterIcon {
     /// 使用中：塗りつぶしのマイクと、入力レベルのバー（0〜4本）
-    static let images: [NSImage] = (0...4).map { draw(mic: "mic.fill", activeBars: $0, dimAlpha: 0.24) }
-    /// 使っていないとき：同じ幅で、マイクの輪郭とごく薄いバー（幅を変えずにメニューバーを揺らさない）
-    static let idle = draw(mic: "mic", activeBars: 0, dimAlpha: 0.1)
+    static let images: [NSImage] = (0...4).map { draw(filled: true, activeBars: $0, dimAlpha: 0.45) }
+    /// 使っていないとき：同じ幅で、マイクの輪郭と薄いバー（幅を変えずにメニューバーを揺らさない。暗いメニューバーでも見える濃さにする）
+    static let idle = draw(filled: false, activeBars: 0, dimAlpha: 0.35)
 
-    private static func draw(mic symbol: String, activeBars: Int, dimAlpha: CGFloat) -> NSImage {
+    /// マイクはアプリのアイコン（tools/make-icon.swift）と同じ形・同じ比率で描く。
+    /// 数字は make-icon.swift の 1 辺 s に対する割合のまま（変えるときは両方）。
+    private static func drawMic(filled: Bool) {
+        let s: CGFloat = 30
+        let origin = NSPoint(x: 6.5 - 0.5 * s, y: 1.6 - 0.275 * s)   // 13pt 幅の中央、台座が下から 1.6pt
+        func p(_ x: CGFloat, _ y: CGFloat) -> NSPoint { NSPoint(x: origin.x + x * s, y: origin.y + y * s) }
+        let line: CGFloat = 1.4
+        // カプセル（使用中は塗り、使っていないときは輪郭だけ）
+        let capsule = NSRect(origin: p(0.405, 0.43), size: NSSize(width: 0.19 * s, height: 0.32 * s))
+        if filled {
+            NSBezierPath(roundedRect: capsule, xRadius: capsule.width / 2, yRadius: capsule.width / 2).fill()
+        } else {
+            let inner = capsule.insetBy(dx: line / 2 - 0.1, dy: line / 2 - 0.1)
+            let outline = NSBezierPath(roundedRect: inner, xRadius: inner.width / 2, yRadius: inner.width / 2)
+            outline.lineWidth = line - 0.2
+            outline.stroke()
+        }
+        // 受け・支柱・台座
+        let holder = NSBezierPath()
+        holder.appendArc(withCenter: p(0.5, 0.525), radius: 0.16 * s, startAngle: 180, endAngle: 360)
+        holder.move(to: p(0.5, 0.365))
+        holder.line(to: p(0.5, 0.275))
+        holder.move(to: p(0.40, 0.275))
+        holder.line(to: p(0.60, 0.275))
+        holder.lineWidth = line
+        holder.lineCapStyle = .round
+        holder.stroke()
+    }
+
+    private static func draw(filled: Bool, activeBars: Int, dimAlpha: CGFloat) -> NSImage {
         let size = NSSize(width: 31, height: 18)
         let image = NSImage(size: size, flipped: false) { _ in
-            let mic = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-            mic?.draw(in: NSRect(x: 0, y: 1, width: 13, height: 16))
+            NSColor.black.set()
+            drawMic(filled: filled)
             for index in 0..<4 {
                 NSColor.black.withAlphaComponent(index < activeBars ? 1 : dimAlpha).setFill()
                 NSBezierPath(
