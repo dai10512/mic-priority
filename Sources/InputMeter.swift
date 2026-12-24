@@ -101,9 +101,9 @@ final class InputMeter {
 @MainActor
 enum MeterIcon {
     /// 使用中：塗りつぶしのマイクと、入力レベルのバー（0〜4本）
-    static let images: [NSImage] = (0...4).map { draw(filled: true, activeBars: $0, dimAlpha: 0.24) }
-    /// 使っていないとき：同じ幅で、マイクの輪郭とごく薄いバー（幅を変えずにメニューバーを揺らさない）
-    static let idle = draw(filled: false, activeBars: 0, dimAlpha: 0.1)
+    static let images: [NSImage] = (0...4).map { draw(filled: true, activeBars: $0, dimAlpha: 0.45) }
+    /// 使っていないとき：同じ幅で、マイクの輪郭と薄いバー（幅を変えずにメニューバーを揺らさない。暗いメニューバーでも見える濃さにする）
+    static let idle = draw(filled: false, activeBars: 0, dimAlpha: 0.35)
 
     /// マイクはアプリのアイコン（tools/make-icon.swift）と同じ形・同じ比率で描く。
     /// 数字は make-icon.swift の 1 辺 s に対する割合のまま（変えるときは両方）。
